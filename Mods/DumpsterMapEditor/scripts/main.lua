@@ -257,7 +257,7 @@ local function fly()
         error(err)
     end
     session.flight = camera
-    notice('Camera ON | WASD + mouse | Space / Alt')
+    notice('Camera ON | WASD + mouse | Space up / Z down')
 end
 local function stopEditor(s)
     s.enabled = false

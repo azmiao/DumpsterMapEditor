@@ -1,6 +1,6 @@
 local flight = {}
 local keys = {}
-for _,name in ipairs({'W','A','S','D','SpaceBar','LeftAlt','RightAlt','MouseX','MouseY'}) do
+for _,name in ipairs({'W','A','S','D','SpaceBar','Z','MouseX','MouseY'}) do
     keys[name] = {KeyName=FName(name)}
 end
 
@@ -10,7 +10,7 @@ end
 
 function flight.update(s,dt)
     local pc,camera = s.pc,s.flight
-    local up = pressed(pc,'SpaceBar')-math.max(pressed(pc,'LeftAlt'),pressed(pc,'RightAlt'))
+    local up = pressed(pc,'SpaceBar')-pressed(pc,'Z')
     local forward = pressed(pc,'W')-pressed(pc,'S')
     local right = pressed(pc,'D')-pressed(pc,'A')
     local dx = pc:GetInputAnalogKeyState(keys.MouseX)
