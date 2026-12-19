@@ -1,6 +1,9 @@
 local UE = require('UEHelpers')
 local dir = assert(debug.getinfo(1, 'S').source:match('^@(.+[/\\])'))
 local layout = dofile(dir .. 'layout.lua')
+local flight = dofile(dir .. 'flight.lua')
+local hud = dofile(dir .. 'reticle.lua')
+local ITEM = '/Game/BP/PhysicsItems/BP_PhysicsItem.BP_PhysicsItem_C'
 local session
 local function valid(o) return o and o:IsValid() end
 local function notice(text)
@@ -36,22 +39,65 @@ local function apply(a, t)
     assert(a:K2_SetActorLocationAndRotation(position(t), rotation(t), false, {}, true), 'Move rejected')
     if t[1] ~= 'start' then a:SetActorScale3D({X=t[9],Y=t[10],Z=t[11]}) end
 end
-local function selectActor(a)
-    assert(here(a) and a:GetAddress() ~= session.pawn:GetAddress(), 'Select a level object')
-    session.selected = a
-    notice(a:GetFullName())
+local function selectActor(a, component)
+    assert(valid(a) and a:IsA('/Script/Engine.Actor') and here(a)
+        and a:GetAddress() ~= session.pawn:GetAddress(), 'Select a level object')
+    session.selected,session.component = a,component
+    hud.selection(session)
+    print('[DumpsterMapEditor] Selected ' .. a:GetFullName() .. '\n')
 end
-local function trace()
+local function trace(optional)
     local cam = session.pc.PlayerCameraManager
     local p = cam:GetCameraLocation()
     local v = UE.GetKismetMathLibrary():GetForwardVector(cam:GetCameraRotation())
     local dest = {X=p.X+v.X*50000,Y=p.Y+v.Y*50000,Z=p.Z+v.Z*50000}
     local hit, color = {}, {R=0,G=0,B=0,A=0}
-    assert(UE.GetKismetSystemLibrary():LineTraceSingle(session.pawn,p,dest,0,false,{},0,hit,true,color,color,0), 'Nothing hit')
+    if not UE.GetKismetSystemLibrary():LineTraceSingle(session.pawn,p,dest,0,false,{},0,hit,true,color,color,0) then
+        if optional then return end
+        error('Nothing hit')
+    end
     local handle = hit.HitObjectHandle
-    return (UnrealVersion:IsBelow(5,4) and handle.Actor or handle.ReferenceObject):Get(), hit
+    local target = (UnrealVersion:IsBelow(5,4) and handle.Actor or handle.ReferenceObject):Get()
+    if optional and not valid(target) then return end
+    assert(valid(target), 'Invalid hit object')
+    if target:IsA('/Script/Engine.ActorComponent') then
+        return target:GetOwner(), hit, target
+    end
+    return target, hit
+end
+local function itemID(actor)
+    local id = actor.ItemDataID
+    return type(id)=='string' and id or id:ToString()
+end
+local function spawnItem(t)
+    local class = StaticFindObject(ITEM)
+    if not valid(class) then class = LoadAsset(ITEM) end
+    assert(valid(class),'Physics item class unavailable')
+    local gameplay = UE.GetGameplayStatics()
+    local transform = {
+        Translation=position(t), Rotation={X=0,Y=0,Z=0,W=1}, Scale3D={X=1,Y=1,Z=1}
+    }
+    -- Configure the data table before the construction script and BeginPlay.
+    local a = gameplay:BeginDeferredActorSpawnFromClass(session.pawn,class,transform,1,nil,1)
+    assert(valid(a),'Item spawn failed: '..t[2])
+    local ok,err = pcall(function()
+        a.UseRandomItemDataID = false
+        a.UseItemDataTable = true
+        a.ItemDataID = t[2]
+        gameplay:FinishSpawningActor(a,transform,1)
+        assert(valid(a) and itemID(a)==t[2] and valid(a.StaticMesh) and valid(a.StaticMesh.StaticMesh),
+            'Item initialization failed: '..t[2])
+        apply(a,t)
+    end)
+    if not ok then
+        if valid(a) then a:K2_DestroyActor() end
+        error(err)
+    end
+    print('[DumpsterMapEditor] Spawned BP_PhysicsItem ID='..t[2]..'\n')
+    return a
 end
 local function spawn(t)
+    if t[1]=='item' then return spawnItem(t) end
     local mesh = StaticFindObject(t[2])
     if not valid(mesh) then mesh = LoadAsset(t[2]) end
     assert(valid(mesh) and mesh:IsA('/Script/Engine.StaticMesh'), 'Missing mesh: ' .. t[2])
@@ -73,14 +119,31 @@ local function selected()
 end
 local function copy()
     local a = selected()
-    local component = a:GetComponentByClass(StaticFindObject('/Script/Engine.StaticMeshComponent'))
-    assert(valid(component) and valid(component.StaticMesh), 'Not a static mesh')
     local _, hit = trace()
-    local t = snapshot(a,'mesh',path(component.StaticMesh))
-    t[3],t[4],t[5] = hit.ImpactPoint.X,hit.ImpactPoint.Y,hit.ImpactPoint.Z
+    local t
+    if path(a:GetClass()) == ITEM then
+        local id = itemID(a)
+        assert(id~='' and id~='None','No item data ID')
+        t = snapshot(a,'item',id)
+        local origin,extent = {},{}
+        a:GetActorBounds(true,origin,extent,false)
+        local n = hit.ImpactNormal
+        local clearance = math.abs(n.X)*extent.X + math.abs(n.Y)*extent.Y + math.abs(n.Z)*extent.Z + 2
+        t[3] = hit.ImpactPoint.X + n.X*clearance + t[3]-origin.X
+        t[4] = hit.ImpactPoint.Y + n.Y*clearance + t[4]-origin.Y
+        t[5] = hit.ImpactPoint.Z + n.Z*clearance + t[5]-origin.Z
+    else
+        local component = session.component
+        if not valid(component) or not component:IsA('/Script/Engine.StaticMeshComponent') then
+            component = a:GetComponentByClass(StaticFindObject('/Script/Engine.StaticMeshComponent'))
+        end
+        assert(valid(component) and valid(component.StaticMesh), 'Not a static mesh')
+        t = snapshot(a,'mesh',path(component.StaticMesh))
+        t[3],t[4],t[5] = hit.ImpactPoint.X,hit.ImpactPoint.Y,hit.ImpactPoint.Z
+    end
     local clone = spawn(t)
     session.edits[clone:GetAddress()] = {actor=clone,row=t}
-    selectActor(clone)
+    selectActor(clone,t[1]=='item' and clone.StaticMesh or clone.StaticMeshComponent)
 end
 local function edit(change)
     local a = selected()
@@ -108,7 +171,8 @@ local function remove()
     local key = selected():GetAddress()
     local e = assert(session.edits[key], 'Original objects cannot be deleted')
     undo(e)
-    session.edits[key],session.selected = nil,nil
+    session.edits[key],session.selected,session.component = nil,nil,nil
+    hud.selection(session)
     notice('Edit removed')
 end
 local function save()
@@ -137,7 +201,7 @@ local function loadLayout()
     local ok,err = pcall(function()
         for _,t in ipairs(rows) do
             if t[1] == 'start' then start = t
-            elseif t[1] == 'mesh' then
+            elseif t[1] == 'mesh' or t[1] == 'item' then
                 local a = spawn(t)
                 local e = {actor=a,row=t}
                 nextEdits[a:GetAddress()] = e
@@ -162,36 +226,94 @@ local function loadLayout()
         error(err)
     end
     for key,e in pairs(session.edits) do if not nextEdits[key] then undo(e) end end
-    session.edits,session.start,session.selected = nextEdits,start,nil
+    session.edits,session.start,session.selected,session.component = nextEdits,start,nil,nil
+    hud.selection(session)
     notice('Loaded: ' .. #rows)
 end
+local function stopFlight()
+    local camera = session.flight
+    if valid(session.pc) then
+        if valid(session.pawn) then session.pawn:EnableInput(session.pc) end
+        if valid(session.pc.Pawn) then session.pc:SetViewTargetWithBlend(session.pc.Pawn,0,0,0,false) end
+    end
+    if valid(camera) then camera:K2_DestroyActor() end
+    session.flight = nil
+    notice('Flight off')
+end
 local function fly()
-    local m = session.pawn.CharacterMovement
-    assert(valid(m), 'No character movement')
-    if session.flight then
-        m:SetMovementMode(session.flight.mode,session.flight.custom)
-        session.pawn:SetActorEnableCollision(session.flight.collision)
-        session.flight = nil
-        notice('Flight off')
-    else
-        session.flight = {mode=m.MovementMode,custom=m.CustomMovementMode,collision=session.pawn:GetActorEnableCollision()}
-        m:SetMovementMode(5,0)
-        session.pawn:SetActorEnableCollision(false)
-        notice('Flight on')
+    if session.flight then return stopFlight() end
+    local manager = session.pc.PlayerCameraManager
+    local class = StaticFindObject('/Script/Engine.CameraActor')
+    assert(valid(class), 'CameraActor unavailable')
+    local camera = session.world:SpawnActor(class,manager:GetCameraLocation(),manager:GetCameraRotation())
+    assert(valid(camera), 'Camera spawn failed')
+    local ok,err = pcall(function()
+        session.pc:SetViewTargetWithBlend(camera,0,0,0,false)
+        session.pawn:DisableInput(session.pc)
+    end)
+    if not ok then
+        camera:K2_DestroyActor()
+        session.pc:SetViewTargetWithBlend(session.pawn,0,0,0,false)
+        error(err)
+    end
+    session.flight = camera
+    notice('Camera ON | WASD + mouse | Space / Alt')
+end
+local function stopEditor(s)
+    s.enabled = false
+    if s.loop then CancelDelayedAction(s.loop); s.loop = nil end
+    if s.flight then stopFlight() end
+    hud.clear(s)
+end
+local function tick(s)
+    if not valid(s.world) or not valid(s.pc) or not valid(s.pawn) or not valid(s.pc.Pawn)
+        or s.pawn:GetAddress() ~= s.pc.Pawn:GetAddress() or not here(s.pawn)
+        or not UE.GetKismetSystemLibrary():IsStandalone(s.pc) then
+        stopEditor(s)
+        return
+    end
+    local dt = math.min(0.1,UE.GetGameplayStatics():GetWorldDeltaSeconds(s.pc))
+    if s.flight then
+        local ok,err = pcall(flight.update,s,dt)
+        if not ok then
+            stopFlight()
+            notice('Camera input: ' .. tostring(err))
+        end
+    end
+    s.refresh = s.refresh-dt
+    if s.refresh <= 0 then
+        local ok,err = pcall(hud.update,s,trace)
+        s.refresh = ok and 0.08 or 2
+        if not ok and err ~= s.hudError then print('[DumpsterMapEditor] HUD: ' .. tostring(err) .. '\n') end
+        s.hudError = err
     end
 end
 local function toggle()
     local pc = UE.GetPlayerController()
     assert(valid(pc) and valid(pc.Pawn) and UE.GetKismetSystemLibrary():IsStandalone(pc), 'Single player only')
     local world = pc:GetWorld()
+    if session and session.enabled then
+        stopEditor(session)
+        notice('Editor OFF')
+        return
+    end
     if not session or not valid(session.world) or session.world:GetAddress() ~= world:GetAddress() then
         local map = path(world):match('^([^%.]+)')
         session = {world=world,map=map,file=dir .. map:match('[^/]+$') .. '.json',edits={}}
     end
-    if session.flight and valid(session.pawn) then fly() end
-    session.flight,session.pc,session.pawn = nil,pc,pc.Pawn
-    session.enabled = not session.enabled
-    notice(session.enabled and 'Editor ON | Ctrl+P pick | Ctrl+F fly' or 'Editor OFF')
+    session.pc,session.pawn = pc,pc.Pawn
+    session.enabled,session.refresh = true,0
+    hud.selection(session)
+    local s = session
+    s.loop = LoopInGameThreadAfterFrames(1,function()
+        if not s.enabled or s ~= session then return end
+        local ok,err = pcall(tick,s)
+        if not ok then
+            print('[DumpsterMapEditor] Update: ' .. tostring(err) .. '\n')
+            stopEditor(s)
+        end
+    end)
+    notice('Editor ON | Ctrl+C select | Ctrl+V paste | Ctrl+F fly')
 end
 local function cycle(class, filter)
     local first,previous
@@ -202,7 +324,8 @@ local function cycle(class, filter)
             previous = valid(session.selected) and session.selected:GetAddress() == a:GetAddress()
         end
     end
-    selectActor(assert(first,'No ' .. class))
+    assert(first,'No ' .. class)
+    selectActor(first)
 end
 local function bind(key,fn)
     RegisterKeyBind(key,{ModifierKey.CONTROL},function()
@@ -210,6 +333,7 @@ local function bind(key,fn)
             if fn ~= toggle and not (session and session.enabled and valid(session.world) and valid(session.pc)
                 and here(session.pawn) and valid(session.pc.Pawn) and session.pc.Pawn:GetAddress() == session.pawn:GetAddress()
                 and UE.GetKismetSystemLibrary():IsStandalone(session.pc)) then return end
+            if session then session.refresh = 0 end
             local ok,err = pcall(fn)
             if not ok then pcall(notice,tostring(err)) end
         end)
@@ -217,8 +341,11 @@ local function bind(key,fn)
 end
 bind(Key.F6,toggle)
 bind(Key.F,fly)
-bind(Key.P,function() selectActor(trace()) end)
-bind(Key.B,copy)
+bind(Key.C,function()
+    local actor,_,component = trace()
+    selectActor(actor,component)
+end)
+bind(Key.V,copy)
 bind(Key.BACKSPACE,remove)
 bind(Key.F5,save)
 bind(Key.F9,loadLayout)
@@ -247,12 +374,6 @@ bind(Key.G,function()
     local _,hit = trace()
     edit(function(t) t[3],t[4],t[5] = hit.ImpactPoint.X,hit.ImpactPoint.Y,hit.ImpactPoint.Z end)
 end)
-for key,delta in pairs({[Key.PAGE_UP]=100,[Key.PAGE_DOWN]=-100}) do
-    bind(key,function()
-        assert(session.flight,'Enable flight first')
-        local t = snapshot(session.pawn,'start','player'); t[5]=t[5]+delta; apply(session.pawn,t)
-    end)
-end
 for key,op in pairs({[Key.NUM_FOUR]={3,-25},[Key.NUM_SIX]={3,25},[Key.NUM_TWO]={4,-25},[Key.NUM_EIGHT]={4,25},
     [Key.NUM_ONE]={5,-25},[Key.NUM_SEVEN]={5,25},[Key.NUM_THREE]={7,-15},[Key.NUM_NINE]={7,15}}) do
     bind(key,function() edit(function(t) t[op[1]]=t[op[1]]+op[2] end) end)
